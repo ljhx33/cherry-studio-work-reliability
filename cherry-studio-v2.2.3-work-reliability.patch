@@ -1,0 +1,146 @@
+diff --git a/src/main/ai/agentSession/RootMessageProjection.ts b/src/main/ai/agentSession/RootMessageProjection.ts
+index 5f2f5f45c..c94e56db8 100644
+--- a/src/main/ai/agentSession/RootMessageProjection.ts
++++ b/src/main/ai/agentSession/RootMessageProjection.ts
+@@ -42,7 +42,10 @@ export class RootMessageProjection {
+     const bodies = new Map<string, CherryUIMessage['parts']>()
+     const ranges = new Map<string, { offset: number; count: number }[]>()
+     for (const [id, range] of Object.entries(saved?.sources ?? {})) {
+-      if (this.removed.has(id) || !messages.hasSessionMessage(context.sessionId, range.messageId)) {
++      if (
++        this.removed.has(id) ||
++        (!bodies.has(range.messageId) && !messages.hasSessionMessage(context.sessionId, range.messageId))
++      ) {
+         this.removed.add(id)
+         continue
+       }
+diff --git a/src/main/ai/agentSession/__tests__/RootMessageProjection.test.ts b/src/main/ai/agentSession/__tests__/RootMessageProjection.test.ts
+index c920c92b3..af8f7fd79 100644
+--- a/src/main/ai/agentSession/__tests__/RootMessageProjection.test.ts
++++ b/src/main/ai/agentSession/__tests__/RootMessageProjection.test.ts
+@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
+ import { setupTestDatabase } from '@test-helpers/db'
+ import { isToolUIPart } from 'ai'
+ import { eq } from 'drizzle-orm'
+-import { expect, it } from 'vitest'
++import { expect, it, vi } from 'vitest'
+ 
+ import { application } from '@application'
+ import { runtimeId } from '@cherrystudio/agent-runtime'
+@@ -55,6 +55,25 @@ const text = (id: string, value: string): CherryUIMessage => ({
+   parts: [{ type: 'text', text: value, state: 'done' }]
+ })
+ 
++it('reads a saved reply once when many native sources belong to that reply', () => {
++  const f = fixture()
++  const reply = f.reply()
++  const fragments = Array.from({ length: 64 }, (_, i) => text(`source-${i}`, `part ${i}`))
++  f.projection.accept(f.update(fragments), reply)
++  f.save(reply)
++  const exists = vi.spyOn(messages, 'hasSessionMessage')
++  const read = vi.spyOn(messages, 'getSessionMessage')
++  try {
++    const restored = new RootMessageProjection(f.context.id)
++    expect(restored.parts(reply)).toEqual(fragments.flatMap((fragment) => fragment.parts))
++    expect(exists.mock.calls).toEqual([[f.sessionId, reply]])
++    expect(read.mock.calls).toEqual([[f.sessionId, reply]])
++  } finally {
++    exists.mockRestore()
++    read.mockRestore()
++  }
++})
++
+ it.each(['connected', 'reconnected'])(
+   'keeps a deleted reply out of %s projection replay and the next reply',
+   (mode) => {
+diff --git a/src/main/ai/runtime/claudeCode/ClaudeCodeRuntimeDriver.ts b/src/main/ai/runtime/claudeCode/ClaudeCodeRuntimeDriver.ts
+index 2cc54db03..ddd4ec288 100644
+--- a/src/main/ai/runtime/claudeCode/ClaudeCodeRuntimeDriver.ts
++++ b/src/main/ai/runtime/claudeCode/ClaudeCodeRuntimeDriver.ts
+@@ -14,6 +14,7 @@ import type {
+ import { agentService } from '@data/services/AgentService'
+ import { agentSessionContextService as contexts } from '@data/services/AgentSessionContextService'
+ import { agentSessionMessageService as messages } from '@data/services/AgentSessionMessageService'
++import { agentSessionService } from '@data/services/AgentSessionService'
+ import { modelService } from '@data/services/ModelService'
+ import { loggerService } from '@logger'
+ import { ChildThreadProjection } from '@main/ai/agentSession/ChildThreadProjection'
+@@ -783,6 +784,10 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
+     granted?: ClaudeThreadHandle,
+     saved?: ReturnType<typeof contexts.context>
+   ): Promise<ClaudeChildResource | undefined> {
++    if (saved && !agentSessionService.isLiveSession(saved.sessionId)) {
++      await granted?.release()
++      return undefined
++    }
+     const key = JSON.stringify([thread.backendId, thread.id])
+     const existing = this.children.get(key)
+     if (existing) {
+@@ -828,6 +833,12 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
+             )
+           }
+         }
++        // The native archive may rediscover a child that the user moved to Trash.
++        if (!agentSessionService.isLiveSession(context.sessionId)) {
++          await handle.release()
++          this.children.delete(key)
++          return undefined
++        }
+         const childContext = context
+         const access = handle
+         // The SDK stores the child prompt without forwarding it in the live conversation feed.
+diff --git a/src/main/ai/runtime/claudeCode/__tests__/desktopRuntime.integration.test.ts b/src/main/ai/runtime/claudeCode/__tests__/desktopRuntime.integration.test.ts
+index 8b0b7851f..aa7f46045 100644
+--- a/src/main/ai/runtime/claudeCode/__tests__/desktopRuntime.integration.test.ts
++++ b/src/main/ai/runtime/claudeCode/__tests__/desktopRuntime.integration.test.ts
+@@ -597,6 +597,29 @@ it('restores nested children under their immediate parent after an attachment fa
+   }
+ }, 30000)
+ 
++it('leaves a trashed native child in Trash when reopening its parent', async () => {
++  const test = await desktop()
++  const connection = await test.connect()
++  await connection.send(test.input('Spawn a child'))
++  const root = await test.request()
++  root.reply.block(spawnChild('toolu_trashed'))
++  root.reply.finish('tool_use')
++  const child = await test.request()
++  child.reply.block({ type: 'text', text: 'Child answer' })
++  child.reply.finish()
++  const result = await test.request()
++  result.reply.block({ type: 'text', text: 'Done' })
++  result.reply.finish()
++  await test.wait('turn-complete')
++  const saved = contexts.findChild(test.sessionId, 'toolu_trashed')!
++  await connection.close()
++  dbh.db.update(agentSessionTable).set({ deletedAt: Date.now() }).where(eq(agentSessionTable.id, saved.sessionId)).run()
++  const reopened = await test.connect()
++  expect(await reopened.childProjection!('toolu_trashed')).toBeUndefined()
++  expect(contexts.context(saved.id).sessionId).toBe(saved.sessionId)
++  await reopened.close()
++}, 30000)
++
+ // Stopping one native task must not close the Query owner or interrupt a sibling's projection.
+ it('stops one background child while its sibling persists its answer', async () => {
+   const test = await desktop()
+diff --git a/src/main/data/services/AgentSessionService.ts b/src/main/data/services/AgentSessionService.ts
+index c0762b9a4..dd616d58a 100644
+--- a/src/main/data/services/AgentSessionService.ts
++++ b/src/main/data/services/AgentSessionService.ts
+@@ -440,6 +440,16 @@ export class AgentSessionService {
+     )
+   }
+ 
++  isLiveSession(id: string): boolean {
++    return Boolean(
++      application.get('DbService').getDb()
++        .select({ id: sessionsTable.id })
++        .from(sessionsTable)
++        .where(and(eq(sessionsTable.id, id), isNull(sessionsTable.deletedAt)))
++        .get()
++    )
++  }
++
+   getById(id: string): AgentSessionEntity {
+     return this.readById(id)
+   }
